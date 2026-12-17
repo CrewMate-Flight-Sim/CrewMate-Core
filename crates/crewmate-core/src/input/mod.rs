@@ -13,8 +13,8 @@ use crate::bridges::speech_bridge::SPEECH_BRIDGE_STATE;
 use joystick::Joysticks;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-// SAPI only raises a result after trailing silence, so muting right on release drops the last command
-const PTT_RELEASE_TAIL: Duration = Duration::from_millis(600);
+// SAPI only raises a result after trailing silence, so a release must not act on the mic until the last phrase is in
+const RELEASE_TAIL: Duration = Duration::from_millis(600);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -53,23 +53,32 @@ pub enum InputBinding {
 struct Bindings {
     ptt: Option<InputBinding>,
     toggle: Option<InputBinding>,
+    hold_mute: Option<InputBinding>,
     capture: Option<u64>,
     capture_seq: u64,
 }
 
-// PTT is only mute/unmute, so both the user's mic switch and the PTT button feed the one sidecar flag
+// PTT is only mute/unmute, so the user's mic switch, the PTT and the hold-to-mute button all feed the one sidecar flag
 #[derive(Default)]
 struct MicGate {
     user_muted: bool,
+    hold_muted: bool,
     ptt_mode: bool,
     ptt_open: bool,
 }
 
 impl MicGate {
     fn apply(&self) {
-        let muted = self.user_muted || (self.ptt_mode && !self.ptt_open);
+        let muted = self.user_muted || self.hold_muted || (self.ptt_mode && !self.ptt_open);
         if let Some(bridge) = SPEECH_BRIDGE_STATE.get() {
             bridge.send_config(&format!(r#"{{"muted":{}}}"#, muted));
+        }
+    }
+
+    fn set_hold_muted(&mut self, held: bool) {
+        if self.hold_muted != held {
+            self.hold_muted = held;
+            self.apply();
         }
     }
 
@@ -192,16 +201,23 @@ fn run(app: AppHandle, hwnd: isize, state: InputState) {
     let mut toggle_was_down = false;
     let mut last_toggle: Option<InputBinding> = None;
     let mut ptt_close_at: Option<Instant> = None;
+    let mut hold_mute_was_down = false;
+    let mut hold_mute_end_at: Option<Instant> = None;
 
     loop {
         thread::sleep(POLL_INTERVAL);
 
-        let (ptt, toggle, capture_id) = {
+        let (ptt, toggle, hold_mute, capture_id) = {
             let b = state
                 .bindings
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            (b.ptt.clone(), b.toggle.clone(), b.capture)
+            (
+                b.ptt.clone(),
+                b.toggle.clone(),
+                b.hold_mute.clone(),
+                b.capture,
+            )
         };
 
         if let Some(id) = capture_id {
@@ -210,6 +226,12 @@ fn run(app: AppHandle, hwnd: isize, state: InputState) {
                 ptt_close_at = None;
                 let _ = app.emit("ptt_state", serde_json::json!({ "held": false }));
                 lock_gate(&state).set_ptt_open(false);
+            }
+            if hold_mute_was_down || hold_mute_end_at.is_some() {
+                hold_mute_was_down = false;
+                hold_mute_end_at = None;
+                let _ = app.emit("hold_mute_state", serde_json::json!({ "held": false }));
+                lock_gate(&state).set_hold_muted(false);
             }
 
             if capture.as_ref().map(|c| c.id) != Some(id) {
@@ -253,7 +275,7 @@ fn run(app: AppHandle, hwnd: isize, state: InputState) {
         }
         capture = None;
 
-        let wanted: Vec<(&str, &str)> = [ptt.as_ref(), toggle.as_ref()]
+        let wanted: Vec<(&str, &str)> = [ptt.as_ref(), toggle.as_ref(), hold_mute.as_ref()]
             .into_iter()
             .flatten()
             .filter_map(|b| match b {
@@ -277,12 +299,35 @@ fn run(app: AppHandle, hwnd: isize, state: InputState) {
                 ptt_close_at = None;
                 lock_gate(&state).set_ptt_open(true);
             } else {
-                ptt_close_at = Some(Instant::now() + PTT_RELEASE_TAIL);
+                ptt_close_at = Some(Instant::now() + RELEASE_TAIL);
             }
         }
         if ptt_close_at.is_some_and(|t| Instant::now() >= t) {
             ptt_close_at = None;
             lock_gate(&state).set_ptt_open(false);
+        }
+
+        let hold_mute_down = hold_mute.as_ref().is_some_and(|b| is_down(b, &joysticks));
+        if hold_mute_down != hold_mute_was_down {
+            hold_mute_was_down = hold_mute_down;
+            log::info!(
+                "[Input] Hold to mute {}",
+                if hold_mute_down { "held" } else { "released" }
+            );
+            let _ = app.emit(
+                "hold_mute_state",
+                serde_json::json!({ "held": hold_mute_down }),
+            );
+            if hold_mute_down {
+                hold_mute_end_at = None;
+                lock_gate(&state).set_hold_muted(true);
+            } else {
+                hold_mute_end_at = Some(Instant::now() + RELEASE_TAIL);
+            }
+        }
+        if hold_mute_end_at.is_some_and(|t| Instant::now() >= t) {
+            hold_mute_end_at = None;
+            lock_gate(&state).set_hold_muted(false);
         }
 
         let toggle_down = toggle.as_ref().is_some_and(|b| is_down(b, &joysticks));
@@ -323,6 +368,7 @@ pub fn set_mic_bindings(
     state: tauri::State<'_, InputState>,
     ptt: Option<InputBinding>,
     toggle: Option<InputBinding>,
+    hold_mute: Option<InputBinding>,
 ) {
     let mut b = state
         .bindings
@@ -330,6 +376,7 @@ pub fn set_mic_bindings(
         .unwrap_or_else(PoisonError::into_inner);
     b.ptt = ptt;
     b.toggle = toggle;
+    b.hold_mute = hold_mute;
 }
 
 #[tauri::command]

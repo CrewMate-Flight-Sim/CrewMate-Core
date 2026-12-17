@@ -1,6 +1,6 @@
 [package]
 name = "crewmate-core"
-version = "1.0.0"
+version = "1.1.0"
 description = "Shared Tauri backend of the CrewMate aircraft apps"
 authors = ["Márcio Araújo"]
 license = "GPL-3.0-only"
