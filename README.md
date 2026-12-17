@@ -116,7 +116,7 @@ The frontend of every app depends on these names. Renaming or removing one, or c
 - **App**: `close-requested`.
 - **SimConnect**: `telemetry_data`, `simconnect-aircraft-title`, `sim-in-flight`.
 - **Speech**: `speech_recognized`, `speech_engine_status`, `speech_engine_error`.
-- **Input**: `ptt_state`, `mic_toggle_pressed`, `input_captured`, `input_capture_cancelled`.
+- **Input**: `ptt_state`, `hold_mute_state`, `mic_toggle_pressed`, `input_captured`, `input_capture_cancelled`.
 
 The sidecar is always called `copilot_speech`. Every log line keeps its `[Module]` prefix and wording, because users and maintainers search logs for them.
 
