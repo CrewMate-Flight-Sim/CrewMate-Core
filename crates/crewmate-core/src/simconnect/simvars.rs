@@ -1,11 +1,12 @@
 use anyhow::Result;
-use log::info;
+use log::{info, warn};
 use msfs::sys;
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::Emitter;
 
@@ -121,6 +122,13 @@ fn parse_write(expr: &str) -> Option<WriteOp> {
     None
 }
 
+/// What the dispatch callback receives from the sim.
+#[derive(Default)]
+struct Inbox {
+    values: Mutex<HashMap<u32, f64>>,
+    quit: AtomicBool,
+}
+
 // ── SimVars ───────────────────────────────────────────────────────────────────
 struct SimVars {
     handle: sys::HANDLE,
@@ -130,12 +138,12 @@ struct SimVars {
     define_seq: u32,
     request_seq: u32,
     event_seq: sys::DWORD,
-    cache: Arc<Mutex<HashMap<u32, f64>>>,
+    inbox: Arc<Inbox>,
 }
 
 impl SimVars {
     fn open(name: &str) -> Result<Self> {
-        let cache: Arc<Mutex<HashMap<u32, f64>>> = Arc::new(Mutex::new(HashMap::new()));
+        let inbox = Arc::new(Inbox::default());
         let mut handle = 0;
         let c_name = CString::new(name).unwrap();
         let hr = unsafe {
@@ -146,7 +154,7 @@ impl SimVars {
             sys::SimConnect_CallDispatch(
                 handle,
                 Some(dispatch_cb),
-                Arc::as_ptr(&cache) as *mut std::ffi::c_void,
+                Arc::as_ptr(&inbox) as *mut std::ffi::c_void,
             );
         }
         info!("[SimVars] Connected as \"{name}\"");
@@ -158,7 +166,7 @@ impl SimVars {
             define_seq: 1,
             request_seq: 0,
             event_seq: 0,
-            cache,
+            inbox,
         })
     }
 
@@ -206,7 +214,7 @@ impl SimVars {
     /// Returns the last received value for `datum`, or `None` if not yet received.
     fn get_cached(&self, datum: &str) -> Option<f64> {
         let (_, request_id) = self.reads.get(datum)?;
-        self.cache.lock().ok()?.get(request_id).copied()
+        self.inbox.values.lock().ok()?.get(request_id).copied()
     }
 
     /// Write a float64 value to a sim variable or L-var.
@@ -273,14 +281,20 @@ impl SimVars {
         Ok(())
     }
 
-    fn call_dispatch(&mut self) {
-        unsafe {
+    /// Returns false once the sim has closed.
+    fn call_dispatch(&mut self) -> bool {
+        let hr = unsafe {
             sys::SimConnect_CallDispatch(
                 self.handle,
                 Some(dispatch_cb),
-                Arc::as_ptr(&self.cache) as *mut std::ffi::c_void,
-            );
-        }
+                Arc::as_ptr(&self.inbox) as *mut std::ffi::c_void,
+            )
+        };
+        hr >= 0 && !self.inbox.quit.load(Ordering::Relaxed)
+    }
+
+    fn has_values(&self) -> bool {
+        self.inbox.values.lock().is_ok_and(|v| !v.is_empty())
     }
 
     fn alloc_define(&mut self) -> u32 {
@@ -345,19 +359,24 @@ extern "C" fn dispatch_cb(
     context: *mut std::ffi::c_void,
 ) {
     unsafe {
-        if (*recv).dwID as sys::SIMCONNECT_RECV_ID
-            != sys::SIMCONNECT_RECV_ID_SIMCONNECT_RECV_ID_SIMOBJECT_DATA
-        {
+        let inbox = &*(context as *const Inbox);
+        let id = (*recv).dwID as sys::SIMCONNECT_RECV_ID;
+        if id == sys::SIMCONNECT_RECV_ID_SIMCONNECT_RECV_ID_QUIT {
+            inbox.quit.store(true, Ordering::Relaxed);
+        }
+        if id != sys::SIMCONNECT_RECV_ID_SIMCONNECT_RECV_ID_SIMOBJECT_DATA {
             return;
         }
         let data = &*(recv as *const sys::SIMCONNECT_RECV_SIMOBJECT_DATA);
         let value = *(std::ptr::addr_of!(data.dwData) as *const f64);
-        let cache = &*(context as *const Mutex<HashMap<u32, f64>>);
-        if let Ok(mut guard) = cache.lock() {
+        if let Ok(mut guard) = inbox.values.lock() {
             guard.insert(data.dwRequestID, value);
         }
     }
 }
+
+/// How long after the first value to wait for the rest, for variables the sim never sends.
+const FIRST_VALUES_TIMEOUT: Duration = Duration::from_secs(2);
 
 // ── Worker thread ─────────────────────────────────────────────────────────────
 
@@ -366,6 +385,8 @@ struct StreamState {
     variables: Vec<(String, String)>,
     app_handle: tauri::AppHandle,
     interval_ms: u64,
+    first_value_at: Option<Instant>,
+    ready: bool,
 }
 
 pub fn spawn_simvar_worker() -> mpsc::Sender<WorkerRequest> {
@@ -380,7 +401,7 @@ pub fn spawn_simvar_worker() -> mpsc::Sender<WorkerRequest> {
                 .unwrap_or(Duration::from_millis(5));
             match rx.recv_timeout(timeout) {
                 Ok(req) => handle_request(req, &mut sim, &mut stream),
-                Err(mpsc::RecvTimeoutError::Timeout) => on_tick(&mut sim, &stream),
+                Err(mpsc::RecvTimeoutError::Timeout) => on_tick(&mut sim, &mut stream),
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
@@ -448,6 +469,8 @@ fn handle_request(req: WorkerRequest, sim: &mut Option<SimVars>, stream: &mut Op
                 variables: var_pairs,
                 app_handle,
                 interval_ms,
+                first_value_at: None,
+                ready: false,
             });
             let _ = respond_to.send(Ok(()));
         }
@@ -471,10 +494,42 @@ fn execute_write(sim: &mut SimVars, expr: &str) -> Result<(), String> {
     }
 }
 
-fn on_tick(sim: &mut Option<SimVars>, stream: &Option<StreamState>) {
+/// Telemetry waits for every variable, because a missing one reads as 0 and looks like a real change.
+fn all_values_arrived(c: &SimVars, s: &mut StreamState) -> bool {
+    if s.ready {
+        return true;
+    }
+    if s.first_value_at.is_none() && c.has_values() {
+        s.first_value_at = Some(Instant::now());
+    }
+    let missing: Vec<&str> = s
+        .variables
+        .iter()
+        .filter(|(_, datum)| c.get_cached(datum).is_none())
+        .map(|(key, _)| key.as_str())
+        .collect();
+    let timed_out = s
+        .first_value_at
+        .is_some_and(|t| t.elapsed() >= FIRST_VALUES_TIMEOUT);
+    s.ready = missing.is_empty() || timed_out;
+    if s.ready && !missing.is_empty() {
+        warn!("[SimVars] No value from the sim for {missing:?}, sent as 0");
+    }
+    s.ready
+}
+
+fn on_tick(sim: &mut Option<SimVars>, stream: &mut Option<StreamState>) {
     let Some(ref mut c) = sim else { return };
-    c.call_dispatch();
-    let Some(ref s) = stream else { return };
+    if !c.call_dispatch() {
+        info!("[SimVars] Sim closed");
+        *sim = None;
+        *stream = None;
+        return;
+    }
+    let Some(ref mut s) = stream else { return };
+    if !all_values_arrived(c, s) {
+        return;
+    }
     let values: HashMap<_, _> = s
         .variables
         .iter()
