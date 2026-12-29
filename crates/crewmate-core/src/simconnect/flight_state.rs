@@ -1,3 +1,4 @@
+use log::info;
 use msfs::sim_connect::{Period, SimConnect, SimConnectRecv};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -37,8 +38,8 @@ impl ::msfs::sim_connect::DataDefinition for CameraState {
     )];
 }
 
-/// Polls CAMERA STATE once per second until the user enters the cockpit (value < 11),
-/// then emits `"sim-in-flight"=true` once and exits. Pausing mid-flight has no effect.
+/// Emits `"sim-in-flight"` true once the user is in the cockpit (CAMERA STATE < 11), false when the sim closes.
+/// Pausing mid-flight has no effect.
 pub fn start_flight_state_stream(app: AppHandle) {
     thread::spawn(move || loop {
         let cockpit_detected = Arc::new(AtomicBool::new(false));
@@ -84,7 +85,7 @@ pub fn start_flight_state_stream(app: AppHandle) {
             continue;
         }
 
-        while !cockpit_detected.load(Ordering::SeqCst) && !quit.load(Ordering::SeqCst) {
+        while !quit.load(Ordering::SeqCst) {
             if sim.call_dispatch().is_err() {
                 break;
             }
@@ -92,8 +93,12 @@ pub fn start_flight_state_stream(app: AppHandle) {
         }
 
         if cockpit_detected.load(Ordering::SeqCst) {
-            return;
-        } // cockpit detected — thread done
-        thread::sleep(Duration::from_secs(2)); // sim closed before cockpit — retry
+            info!("[FlightState] Sim closed");
+            IN_COCKPIT.store(false, Ordering::Relaxed);
+            // Emitted late, or telemetry still on its way would mark the app as connected again
+            thread::sleep(Duration::from_millis(300));
+            let _ = app.emit("sim-in-flight", false);
+        }
+        thread::sleep(Duration::from_secs(2));
     });
 }
